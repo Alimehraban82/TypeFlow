@@ -11,8 +11,10 @@ export default function CreatorView() {
   useStoreRevision()
   const [copied, setCopied] = useState(false)
   async function openTelegram() {
-    if (isDesktop) await openUrl(TG)
-    else window.open(TG, '_blank', 'noopener')
+    if (isDesktop) {
+      try { await openUrl(TG); return } catch { /* fall through to window.open */ }
+    }
+    window.open(TG, '_blank', 'noopener')
   }
   async function copyId() {
     try { await navigator.clipboard.writeText('@alimehraban2237'); setCopied(true) } catch { setCopied(false) }

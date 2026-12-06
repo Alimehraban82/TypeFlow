@@ -13,7 +13,7 @@ test('window capabilities grant only the required core APIs', async () => {
     'core:window:allow-set-title',
     'core:resources:allow-close',
     'process:allow-restart',
-    'opener:allow-open-url',
+    { identifier: 'opener:allow-open-url', allow: [{ url: 'https://t.me/*' }] },
   ])
   assert.deepEqual(captions.permissions, ['core:window:allow-close'])
 })
