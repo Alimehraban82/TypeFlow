@@ -191,7 +191,7 @@ fn model_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
     let mut asr = base.join("en-fa.tzf.gz");
     let mut vad = base.join("silero_vad.onnx.gz");
     if cfg!(debug_assertions) && !asr.exists() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../vendor/tinyasr/models");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../vendor/models");
         asr = root.join("en-fa.tzf.gz"); vad = root.join("silero_vad.onnx.gz");
     }
     Ok((asr, vad))
@@ -417,7 +417,6 @@ fn stop_recording(window: tauri::WebviewWindow, state: State<'_, Controller>) ->
 }
 fn main() {
     tauri::Builder::default().manage(Controller::default())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
         .on_window_event(|window, event| {

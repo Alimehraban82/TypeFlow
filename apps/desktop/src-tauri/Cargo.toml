@@ -18,6 +18,5 @@ audio-processing = { path = "../../../crates/audio-processing" }
 typeflow-file-audio = { path = "../../../crates/file-audio" }
 rfd = "0.15"
 tempfile = "3"
-tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-opener = "2"

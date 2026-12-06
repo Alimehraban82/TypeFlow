@@ -12,9 +12,6 @@ test('window capabilities grant only the required core APIs', async () => {
   assert.deepEqual(main.permissions, [
     'core:window:allow-set-title',
     'core:resources:allow-close',
-    'updater:allow-check',
-    'updater:allow-download',
-    'updater:allow-install',
     'process:allow-restart',
     'opener:allow-open-url',
   ])

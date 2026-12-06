@@ -32,8 +32,8 @@
       "minimumSystemVersion": "11.0"
     },
     "resources": {
-      "../../../vendor/tinyasr/models/en-fa.tzf.gz": "models/en-fa.tzf.gz",
-      "../../../vendor/tinyasr/models/silero_vad.onnx.gz": "models/silero_vad.onnx.gz"
+      "../../../vendor/models/en-fa.tzf.gz": "models/en-fa.tzf.gz",
+      "../../../vendor/models/silero_vad.onnx.gz": "models/silero_vad.onnx.gz"
     },
     "icon": [
       "icons/32x32.png",
