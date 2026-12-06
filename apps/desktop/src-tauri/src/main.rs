@@ -1,4 +1,4 @@
-//#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // TEMP-DIAG: console enabled to surface startup panic
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use asr_native::{Command, Event, Response, Word, Worker};
 use serde::Serialize;
