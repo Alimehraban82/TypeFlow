@@ -1,0 +1,49 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { createServer } from 'vite'
+
+test('transcription views render their existing actions and empty states', async () => {
+  const prior = globalThis.localStorage
+  const oldDocument = globalThis.document
+  globalThis.localStorage = { getItem: () => null, setItem: () => {} }
+  const server = await createServer({ configFile: 'apps/desktop/vite.config.ts', server: { middlewareMode: true }, optimizeDeps: { noDiscovery: true, include: [] } })
+  try {
+    const live = await server.ssrLoadModule('/src/views/LiveView.tsx')
+    const files = await server.ssrLoadModule('/src/views/FilesView.tsx')
+    assert.match(renderToStaticMarkup(createElement(live.default)), /Start recording/)
+    const filesEnglish = renderToStaticMarkup(createElement(files.default))
+    assert.match(filesEnglish, /Choose a file/)
+    assert.doesNotMatch(filesEnglish, /ffmpeg|demuxer|ASF|WMA|transcript-panel/i)
+    const store = await server.ssrLoadModule('/src/store.ts')
+    globalThis.document = { documentElement: { style: { setProperty() {} } } }
+    store.source.value = 'file'
+    store.fileName.value = 'sample.WMA'
+    store.status.value = { state: 'error', message: 'decode failed' }
+    assert.match(renderToStaticMarkup(createElement(files.default)), /Try converting the WMA file to WAV/)
+    store.fileName.value = 'sample.wav'
+    assert.doesNotMatch(renderToStaticMarkup(createElement(files.default)), /Try converting the WMA file to WAV/)
+    store.fileName.value = 'sample.wma'
+    store.status.value = { state: 'processing' }
+    assert.doesNotMatch(renderToStaticMarkup(createElement(files.default)), /Try converting the WMA file to WAV/)
+    store.status.value = { state: 'error' }
+    store.source.value = 'live'
+    assert.doesNotMatch(renderToStaticMarkup(createElement(files.default)), /Try converting the WMA file to WAV/)
+    store.source.value = 'file'
+    store.committed.value = [{ id: 's1', startMs: 1000, endMs: 2000, words: [{ id: 'w1', text: 'book', startMs: 1000, endMs: 2000 }] }]
+    assert.match(renderToStaticMarkup(createElement(files.default)), /transcript-panel/)
+    store.settings.locale = 'fa'
+    const filesPersian = renderToStaticMarkup(createElement(files.default))
+    assert.doesNotMatch(filesPersian, /ffmpeg|demuxer|ASF/i)
+    assert.match(filesPersian, /فایل WMA را به WAV تبدیل کنید/)
+    assert.match(filesPersian, /transcript-panel/)
+    await new Promise(resolve => setImmediate(resolve))
+  } finally {
+    await server.close()
+    if (prior === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = prior
+    if (oldDocument === undefined) delete globalThis.document
+    else globalThis.document = oldDocument
+  }
+})

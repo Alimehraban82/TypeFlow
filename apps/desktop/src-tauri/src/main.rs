@@ -1,0 +1,526 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use asr_native::{Command, Event, Response, Word, Worker};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, thread, time::Duration};
+use tauri::{AppHandle, Manager, State, ipc::Channel};
+
+mod captions;
+mod export_file;
+mod live_pcm;
+mod system_audio;
+mod session_audio;
+use captions::translate_caption;
+use session_audio::SessionAudio;
+
+#[derive(Clone, Copy)]
+enum CommandWindow { Main, Captions }
+
+fn authorize_command(label: &str, allowed: CommandWindow) -> Result<(), String> {
+    let expected = match allowed { CommandWindow::Main => "main", CommandWindow::Captions => "captions" };
+    if label == expected { Ok(()) } else { Err("Command not authorized for this window".into()) }
+}
+
+type Audio = Arc<Mutex<SessionAudio>>;
+
+#[derive(Default)]
+struct Controller { active: Arc<Mutex<Option<Arc<AtomicBool>>>>, audio: Audio, captions: Mutex<CaptionBridge> }
+
+#[derive(Default)]
+struct CaptionBridge { main: Option<(String, Channel<Value>)>, widget: Option<(String, Channel<Value>)>, last_revision: Option<u64>, epoch: u64 }
+
+// JSON numbers must remain exactly representable by the JavaScript receiver.
+const CAPTION_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+impl CaptionBridge {
+    fn register_main(&mut self, id: String, channel: Channel<Value>) -> Result<(), String> {
+        let epoch = self.epoch.checked_add(1).filter(|epoch| *epoch <= CAPTION_MAX_SAFE_INTEGER)
+            .ok_or("Caption epoch exhausted")?;
+        self.epoch = epoch;
+        self.main = Some((id, channel));
+        self.last_revision = None;
+        Ok(())
+    }
+}
+
+fn valid_caption_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn validate_caption_snapshot(snapshot: &Value) -> Result<(), String> {
+    if serde_json::to_vec(snapshot).map_err(|e| e.to_string())?.len() > 16384 {
+        return Err("Caption snapshot too large".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn caption_register(window: tauri::WebviewWindow, state: State<'_, Controller>, id: String, channel: Channel<Value>) -> Result<(), String> {
+    if !valid_caption_id(&id) { return Err("Invalid caption registration".into()); }
+    let notify = {
+        let mut bridge = state.captions.lock().map_err(|_| "Caption bridge unavailable")?;
+        match window.label() {
+            "main" => { bridge.register_main(id, channel)?; if bridge.widget.is_some() { bridge.main.as_ref().map(|(_, c)| c.clone()) } else { None } },
+            "captions" => { bridge.widget = Some((id, channel)); bridge.main.as_ref().map(|(_, c)| c.clone()) },
+            _ => return Err("Command not authorized for this window".into()),
+        }
+    };
+    if let Some(channel) = notify { let _ = channel.send(json!({"type":"ready"})); }
+    Ok(())
+}
+
+#[tauri::command]
+fn caption_unregister(window: tauri::WebviewWindow, state: State<'_, Controller>, id: String) -> Result<(), String> {
+    if !valid_caption_id(&id) { return Err("Invalid caption registration".into()); }
+    let mut bridge = state.captions.lock().map_err(|_| "Caption bridge unavailable")?;
+    let slot = match window.label() { "main" => &mut bridge.main, "captions" => &mut bridge.widget, _ => return Err("Command not authorized for this window".into()) };
+    if slot.as_ref().is_some_and(|(current, _)| current == &id) { *slot = None; }
+    Ok(())
+}
+
+fn caption_revision_is_newer(last: Option<u64>, revision: u64) -> bool {
+    last.is_none_or(|last| revision > last)
+}
+
+#[tauri::command]
+fn caption_publish(window: tauri::WebviewWindow, state: State<'_, Controller>, id: String, revision: u64, snapshot: Value) -> Result<(), String> {
+    authorize_command(window.label(), CommandWindow::Main)?;
+    validate_caption_snapshot(&snapshot)?;
+    caption_publish_to_bridge(&state.captions, &id, revision, snapshot)
+}
+
+// Kept separate so a controllably stalled Channel can exercise the real locking path.
+fn caption_publish_to_bridge(captions: &Mutex<CaptionBridge>, id: &str, revision: u64, snapshot: Value) -> Result<(), String> {
+    if revision > CAPTION_MAX_SAFE_INTEGER { return Err("Invalid caption revision".into()); }
+    let mut bridge = captions.lock().map_err(|_| "Caption bridge unavailable")?;
+    if !bridge.main.as_ref().is_some_and(|(current, _)| current == id) {
+        return Err("Caption registration is no longer active".into());
+    }
+    if !caption_revision_is_newer(bridge.last_revision, revision) { return Ok(()); }
+    // Keep the lock through send: checking under the lock and sending after releasing it
+    // would still allow an older snapshot to overtake a newer one.
+    if let Some((_, channel)) = bridge.widget.as_ref() {
+        channel.send(json!({"type": "snapshot", "epoch": bridge.epoch, "revision": revision, "snapshot": snapshot})).map_err(|e| e.to_string())?;
+    }
+    bridge.last_revision = Some(revision);
+    Ok(())
+}
+
+#[tauri::command]
+fn caption_use_original(window: tauri::WebviewWindow, state: State<'_, Controller>) -> Result<(), String> {
+    authorize_command(window.label(), CommandWindow::Captions)?;
+    let channel = state.captions.lock().map_err(|_| "Caption bridge unavailable")?.main.as_ref().map(|(_, c)| c.clone());
+    if let Some(channel) = channel { channel.send(json!({"type":"use-original"})).map_err(|e| e.to_string())?; }
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeInfo { os: &'static str, architecture: &'static str, logical_cores: usize, engine_ready: bool }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FfmpegStatus { available: bool, version: Option<String> }
+
+/// Reports whether the optional ffmpeg converter was found. The path is not sent to the webview.
+#[tauri::command]
+fn ffmpeg_status(window: tauri::WebviewWindow) -> Result<FfmpegStatus, String> {
+    authorize_command(window.label(), CommandWindow::Main)?;
+    Ok(match typeflow_file_audio::ffmpeg::probe() {
+        Some(info) => FfmpegStatus { available: true, version: Some(info.version) },
+        None => FfmpegStatus { available: false, version: None },
+    })
+}
+
+/// Extensions offered by the file picker. Native decoding covers the first group; the
+/// second group needs ffmpeg, as does Opus, and anything else ffmpeg can read.
+const FILE_EXTENSIONS: &[&str] = &[
+    "wav", "wave", "mp3", "mp2", "m4a", "m4b", "aac", "flac", "ogg", "oga", "mp4", "mov", "mkv", "mka", "caf", "aif", "aiff",
+    "opus", "webm", "wma", "wmv", "amr", "awb", "ac3", "eac3", "dts", "ape", "wv", "mpc", "tta", "gsm", "3gp", "3g2", "avi", "flv", "m4v", "ts", "mts", "m2ts", "ra", "au", "snd", "spx", "weba",
+];
+
+/// Saves an export through a native save dialog. The webview supplies only a suggested file
+/// name and the text; the destination is chosen by the user in the dialog.
+#[tauri::command]
+async fn save_export(window: tauri::WebviewWindow, name: String, content: String) -> Result<bool, String> {
+    authorize_command(window.label(), CommandWindow::Main)?;
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+    const FORMATS: &[&str] = &["txt", "srt", "vtt", "json", "csv", "tsv", "md"];
+    if content.len() > MAX_BYTES { return Err("The export is too large".into()); }
+    let suggested = Path::new(&name).file_name().and_then(|n| n.to_str()).ok_or("Invalid file name")?.to_string();
+    let extension = Path::new(&suggested).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    if !FORMATS.contains(&extension.as_str()) { return Err("Unsupported export format".into()); }
+    tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        let Some(target) = rfd::FileDialog::new().set_file_name(&suggested).add_filter("Export", &[extension.as_str()]).save_file() else { return Ok(false) };
+        // Spreadsheet applications need a byte-order mark to read Persian text as UTF-8.
+        let bytes = if extension == "csv" || extension == "tsv" { format!("\u{feff}{content}") } else { content }.into_bytes();
+        export_file::save(&target, &bytes).map_err(|e| format!("Could not save the file: {e}"))?;
+        Ok(true)
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn runtime_info(window: tauri::WebviewWindow) -> Result<RuntimeInfo, String> {
+    authorize_command(window.label(), CommandWindow::Main)?;
+    Ok(RuntimeInfo { os: std::env::consts::OS, architecture: std::env::consts::ARCH,
+        logical_cores: thread::available_parallelism().map(|n| n.get()).unwrap_or(1), engine_ready: true })
+}
+
+/// `code` is a stable identifier the interface localizes; `message` is an English
+/// fallback and carries the raw detail for errors.
+fn status(channel: &Channel<Value>, state: &str, code: &str, message: &str) {
+    let _ = channel.send(json!({"type":"status", "payload":{"state":state,"code":code,"message":message}}));
+}
+fn words(words: Vec<Word>) -> Vec<Value> {
+    words.into_iter().map(|w| json!({"text":w.text,"start":w.start,"end":w.end,"join":w.join})).collect()
+}
+fn emit_events(channel: &Channel<Value>, events: Vec<Event>) {
+    for event in events {
+        let event = match event {
+            Event::Commit(w) => json!({"type":"commit","words":words(w)}),
+            Event::Partial { open, tail } => json!({"type":"partial","open":words(open),"tail":words(tail)}),
+            Event::Language(lang) => json!({"type":"language","lang":lang}),
+            Event::Eou { at, p } => json!({"type":"eou","at":at,"p":p}),
+        };
+        let _ = channel.send(json!({"type":"event", "payload":event}));
+    }
+}
+fn model_paths(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
+    let base = app.path().resource_dir().map_err(|e| e.to_string())?.join("models");
+    let mut asr = base.join("en-fa.tzf.gz");
+    let mut vad = base.join("silero_vad.onnx.gz");
+    if cfg!(debug_assertions) && !asr.exists() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../vendor/tinyasr/models");
+        asr = root.join("en-fa.tzf.gz"); vad = root.join("silero_vad.onnx.gz");
+    }
+    Ok((asr, vad))
+}
+fn response(worker: &Worker) -> Result<Response, String> {
+    match worker.responses.recv() { Ok(Response::Error(e)) => Err(e), Ok(r) => Ok(r), Err(_) => Err("Recognition worker stopped unexpectedly".into()) }
+}
+fn start_worker(app: &AppHandle, language: &str) -> Result<Worker, String> {
+    let (asr, vad) = model_paths(app)?;
+    let threads = thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(1);
+    let worker = Worker::spawn_pinned(asr, vad, threads);
+    if !matches!(response(&worker)?, Response::Ready { .. }) { return Err("Unexpected worker response while loading".into()); }
+    worker.commands.send(Command::Start { language: language.into(), beam: 1 }).map_err(|e| e.to_string())?;
+    if !matches!(response(&worker)?, Response::Started) { return Err("Could not start recognition".into()); }
+    Ok(worker)
+}
+fn push(worker: &Worker, channel: &Channel<Value>, samples: Vec<f32>) -> Result<(), String> {
+    worker.commands.send(Command::Push(samples)).map_err(|e| e.to_string())?;
+    match response(worker)? { Response::Events(events) => { emit_events(channel, events); Ok(()) }, _ => Err("Unexpected recognition response".into()) }
+}
+fn finish(worker: Worker, channel: &Channel<Value>) -> Result<(), String> {
+    worker.commands.send(Command::Finish).map_err(|e| e.to_string())?;
+    match response(&worker)? { Response::Finished(events) => emit_events(channel, events), _ => return Err("Could not finalize recognition".into()) }
+    let _ = worker.commands.send(Command::Shutdown);
+    worker.thread.join().map_err(|_| "Recognition worker panicked".to_string())?;
+    Ok(())
+}
+fn begin(state: &Controller, language: &str) -> Result<Arc<AtomicBool>, String> {
+    if !["auto", "en", "fa"].contains(&language) { return Err("Unsupported language".into()); }
+    let mut active = state.active.lock().map_err(|_| "Controller unavailable")?;
+    if active.is_some() { return Err("A transcription is already active".into()); }
+    let stop = Arc::new(AtomicBool::new(false)); *active = Some(stop.clone()); Ok(stop)
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Source { File, Microphone, System }
+
+fn audio_progress(audio: &SessionAudio, growing: bool) -> Value {
+    json!({
+        "seconds":audio.seconds(), "truncated":audio.truncated(),
+        "peaks":audio.peaks(1200), "growing":growing && !audio.truncated()
+    })
+}
+
+fn capture_live(channel: &Channel<Value>, source: Source, stop: &AtomicBool, mut consume: impl FnMut(Vec<f32>) -> Result<(), String>) -> Result<(), String> {
+    status(channel, "loading", if source == Source::System { "starting_system" } else { "starting_microphone" }, "Opening audio capture");
+    #[cfg(any(target_os="macos", target_os="linux"))]
+    if source == Source::System {
+        let mut first = true;
+        return system_audio::capture(stop, |samples| {
+            if first { status(channel, "recording", "system_audio", "Listening to system audio"); first = false; }
+            consume(samples)
+        });
+    }
+    #[cfg(target_os="windows")]
+    let capture = if source == Source::System { audio_processing::Capture::system_output()? } else { audio_processing::Capture::start(None)? };
+    #[cfg(not(target_os="windows"))]
+    let capture = audio_processing::Capture::start(None)?;
+    status(channel, "recording", if source == Source::System { "system_audio" } else { "recording" }, "Recording");
+    while !stop.load(Ordering::Relaxed) {
+        match capture.events.recv_timeout(Duration::from_millis(100)) {
+            Ok(audio_processing::CaptureEvent::Samples(samples)) => consume(samples)?,
+            Ok(audio_processing::CaptureEvent::Error(e)) => return Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                capture.join()?;
+                return Err("Audio capture ended unexpectedly".into());
+            }
+        }
+    }
+    capture.request_stop();
+    for event in &capture.events {
+        match event {
+            audio_processing::CaptureEvent::Samples(samples) => consume(samples)?,
+            audio_processing::CaptureEvent::Error(e) => return Err(e),
+        }
+    }
+    capture.join()
+}
+
+fn transcribe_path(app: &AppHandle, channel: &Channel<Value>, path: &Path, language: &str, audio: &Audio, stop: &AtomicBool) -> Result<(), String> {
+    // Start the decoder before model loading. Bounded read-ahead makes the first audio immediately playable.
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<f32>>(256);
+    let converted = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let converted = &converted;
+        let decoder = scope.spawn(move || {
+            let mut last_update = None;
+            typeflow_file_audio::decode_auto(path, |backend| {
+                converted.store(backend == typeflow_file_audio::Backend::Ffmpeg, Ordering::Relaxed);
+            }, |samples| {
+                if stop.load(Ordering::Relaxed) { return Err("Transcription cancelled".into()); }
+                let progress = {
+                    let mut audio = audio.lock().map_err(|_| "Audio unavailable")?;
+                    audio.push(samples);
+                    if last_update.is_none_or(|last: std::time::Instant| last.elapsed() >= Duration::from_millis(350)) {
+                        last_update = Some(std::time::Instant::now());
+                        Some(audio_progress(&audio, true))
+                    } else { None }
+                };
+                if let Some(progress) = progress { let _ = channel.send(json!({"type":"audio", "payload":progress})); }
+                sender.send(samples.to_vec()).map_err(|_| "Transcription cancelled".into())
+            })
+        });
+        let recognition: Result<Worker, String> = (|| {
+            let worker = start_worker(app, language)?;
+            let mut reported = None;
+            for samples in &receiver {
+                if stop.load(Ordering::Relaxed) { return Err("Transcription cancelled".into()); }
+                let ffmpeg = converted.load(Ordering::Relaxed);
+                if reported != Some(ffmpeg) {
+                    let code = if ffmpeg { "transcribing_ffmpeg" } else { "transcribing_file" };
+                    status(channel, "processing", code, "Transcribing file");
+                    reported = Some(ffmpeg);
+                }
+                push(&worker, channel, samples)?;
+            }
+            Ok(worker)
+        })();
+        drop(receiver);
+        let decoded = decoder.join().map_err(|_| "Audio decoder stopped unexpectedly")?;
+        let worker = recognition?;
+        decoded?;
+        status(channel, "processing", "finalizing", "Finalizing transcript");
+        finish(worker, channel)
+    })
+}
+
+fn launch(app: AppHandle, channel: Channel<Value>, active: Arc<Mutex<Option<Arc<AtomicBool>>>>, audio: Audio, stop: Arc<AtomicBool>, language: String, source: Source) {
+    thread::spawn(move || {
+        let mut began = false;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
+            let path = if source == Source::File {
+                status(&channel, "loading", "choose_file", "Choose an audio or video file");
+                match rfd::FileDialog::new().add_filter("Audio and video", FILE_EXTENSIONS).pick_file() {
+                    Some(path) => Some(path), None => return Ok(())
+                }
+            } else { None };
+            if stop.load(Ordering::Relaxed) { return Ok(()); }
+            began = true;
+            audio.lock().map_err(|_| "Audio unavailable")?.clear();
+            let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy());
+            let kind = match source { Source::File => "file", Source::System => "system", Source::Microphone => "live" };
+            let _ = channel.send(json!({"type":"start", "payload":{"kind":kind, "name":name}}));
+            status(&channel, "loading", "loading_model", "Loading the speech model");
+            if let Some(path) = path { return transcribe_path(&app, &channel, &path, &language, &audio, &stop); }
+            let worker = start_worker(&app, &language)?;
+            if stop.load(Ordering::Relaxed) { return finish(worker, &channel); }
+            let consume = |samples: Vec<f32>| {
+                if source == Source::Microphone { audio.lock().map_err(|_| "Audio unavailable")?.push(&samples); }
+                push(&worker, &channel, samples)
+            };
+            let mut pcm = live_pcm::LivePcm::default();
+            let captured = capture_live(&channel, source, &stop, |samples| pcm.feed(&samples, &consume));
+            status(&channel, "processing", "finalizing", "Finalizing transcript");
+            let tail = pcm.flush(consume);
+            let finalized = finish(worker, &channel);
+            captured.and(tail).and(finalized)
+        }));
+        if began && source != Source::System {
+            let progress = audio.lock().ok().map(|audio| audio_progress(&audio, false));
+            if let Some(progress) = progress { let _ = channel.send(json!({"type":"audio", "payload":progress})); }
+        }
+        if source == Source::System {
+            if let Some(widget) = app.get_webview_window("captions") { let _ = widget.destroy(); }
+        }
+        *active.lock().unwrap() = None;
+        match result {
+            Ok(Ok(())) => status(&channel, "idle", "done", "Ready"),
+            Ok(Err(e)) if e == "Transcription cancelled" => status(&channel, "idle", "cancelled", "Cancelled"),
+            Ok(Err(e)) => status(&channel, "error", "error", &e),
+            Err(_) => status(&channel, "error", "stopped_unexpectedly", "Recognition stopped unexpectedly"),
+        }
+
+    });
+}
+#[tauri::command]
+fn start_recording(window: tauri::WebviewWindow, app: AppHandle, state: State<'_, Controller>, language: String, channel: Channel<Value>) -> Result<(), String> {
+    authorize_command(window.label(), CommandWindow::Main)?;
+    let stop = begin(&state, &language)?; launch(app, channel, state.active.clone(), state.audio.clone(), stop, language, Source::Microphone); Ok(())
+}
+#[tauri::command]
+async fn start_system(window: tauri::WebviewWindow, app: AppHandle, state: State<'_, Controller>, language: String, channel: Channel<Value>) -> Result<(), String> {
+    authorize_command(window.label(), CommandWindow::Main)?;
+    let stop = begin(&state, &language)?;
+    let mut builder = tauri::WebviewWindowBuilder::new(&app, "captions", tauri::WebviewUrl::App("index.html".into()))
+        .title("TypeFlow · Live captions").inner_size(500., 150.).min_inner_size(320., 100.)
+        .always_on_top(true).visible_on_all_workspaces(true).resizable(true).focused(false);
+    if let Some(monitor) = app.get_webview_window("main").and_then(|w| w.current_monitor().ok().flatten()) {
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let x = (area.position.x as f64 + (area.size.width as f64 - 500. * scale).max(0.) / 2.) / scale;
+        let y = (area.position.y as f64 + (area.size.height as f64 - 218. * scale).max(0.)) / scale;
+        builder = builder.position(x, y);
+    }
+    let widget = match builder.build() {
+        Ok(widget) => widget,
+        Err(e) => { *state.active.lock().unwrap() = None; return Err(e.to_string()); }
+    };
+    let cancel = stop.clone();
+    let app_for_cleanup = app.clone();
+    widget.on_window_event(move |e| if matches!(e, tauri::WindowEvent::Destroyed) {
+        cancel.store(true, Ordering::Relaxed);
+        if let Ok(mut bridge) = app_for_cleanup.state::<Controller>().captions.lock() { bridge.widget = None; }
+    });
+    launch(app, channel, state.active.clone(), state.audio.clone(), stop, language, Source::System);
+    Ok(())
+}
+#[tauri::command]
+fn transcribe_file(window: tauri::WebviewWindow, app: AppHandle, state: State<'_, Controller>, language: String, channel: Channel<Value>) -> Result<(), String> {
+    authorize_command(window.label(), CommandWindow::Main)?;
+    let stop = begin(&state, &language)?; launch(app, channel, state.active.clone(), state.audio.clone(), stop, language, Source::File); Ok(())
+}
+#[tauri::command]
+fn session_audio(window: tauri::WebviewWindow, state: State<'_, Controller>, start: usize) -> Result<tauri::ipc::Response, String> {
+    authorize_command(window.label(), CommandWindow::Main)?;
+    Ok(tauri::ipc::Response::new(state.audio.lock().map_err(|_| "Audio unavailable")?.pcm(start)))
+}
+#[tauri::command]
+fn stop_recording(window: tauri::WebviewWindow, state: State<'_, Controller>) -> Result<(), String> {
+    authorize_command(window.label(), CommandWindow::Main)?;
+    let active = state.active.lock().map_err(|_| "Controller unavailable")?;
+    if let Some(stop) = active.as_ref() { stop.store(true, Ordering::Relaxed); Ok(()) } else { Err("No active transcription".into()) }
+}
+fn main() {
+    tauri::Builder::default().manage(Controller::default())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_opener::init())
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                if let Some(overlay) = window.get_webview_window("captions") { let _ = overlay.destroy(); }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![runtime_info, ffmpeg_status, save_export, session_audio, caption_register, caption_unregister, caption_publish, caption_use_original, start_system, translate_caption, start_recording, stop_recording, transcribe_file])
+        .run(tauri::generate_context!()).expect("failed to start TypeFlow");
+}
+
+#[cfg(test)]
+mod authorization_tests {
+    use super::*;
+
+    #[test]
+    fn caption_revision_ordering() {
+        assert!(caption_revision_is_newer(None, 1));
+        assert!(!caption_revision_is_newer(Some(5), 4));
+        assert!(!caption_revision_is_newer(Some(5), 5));
+        assert!(caption_revision_is_newer(Some(5), 6));
+    }
+
+    #[test]
+    fn caption_envelope_epochs_revisions_and_limits() {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        let widget = Channel::<Value>::new(move |message| {
+            let tauri::ipc::InvokeResponseBody::Json(message) = message else { panic!("expected JSON") };
+            tx.send(serde_json::from_str::<Value>(&message).unwrap()).unwrap();
+            Ok(())
+        });
+        let main = || Channel::<Value>::new(|_| Ok(()));
+        let bridge = Mutex::new(CaptionBridge::default());
+        {
+            let mut b = bridge.lock().unwrap();
+            b.widget = Some(("widget".into(), widget));
+            b.register_main("old".into(), main()).unwrap();
+        }
+        caption_publish_to_bridge(&bridge, "old", 5, json!({"text":"first"})).unwrap();
+        caption_publish_to_bridge(&bridge, "old", 5, json!({"text":"duplicate"})).unwrap();
+        caption_publish_to_bridge(&bridge, "old", 4, json!({"text":"stale"})).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), json!({"type":"snapshot", "epoch":1, "revision":5, "snapshot":{"text":"first"}}));
+        assert!(rx.try_recv().is_err());
+        bridge.lock().unwrap().register_main("new".into(), main()).unwrap();
+        assert!(caption_publish_to_bridge(&bridge, "old", 6, json!({})).is_err());
+        caption_publish_to_bridge(&bridge, "new", 1, json!({})).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), json!({"type":"snapshot", "epoch":2, "revision":1, "snapshot":{}}));
+        caption_publish_to_bridge(&bridge, "new", CAPTION_MAX_SAFE_INTEGER, json!({})).unwrap();
+        assert_eq!(rx.try_recv().unwrap()["revision"], CAPTION_MAX_SAFE_INTEGER);
+        assert!(caption_publish_to_bridge(&bridge, "new", CAPTION_MAX_SAFE_INTEGER + 1, json!({})).is_err());
+        let mut b = bridge.lock().unwrap();
+        b.epoch = CAPTION_MAX_SAFE_INTEGER - 1;
+        b.register_main("last".into(), main()).unwrap();
+        assert_eq!(b.epoch, CAPTION_MAX_SAFE_INTEGER);
+        assert!(b.register_main("overflow".into(), main()).is_err());
+        assert_eq!(b.main.as_ref().unwrap().0, "last");
+    }
+
+    #[test]
+    fn stalled_caption_send_holds_bridge_until_send_returns() {
+        use std::sync::mpsc;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let widget = Channel::<Value>::new(move |_| {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+            Ok(())
+        });
+        let main = Channel::<Value>::new(|_| Ok(()));
+        let bridge = Arc::new(Mutex::new(CaptionBridge {
+            main: Some(("main".into(), main)),
+            widget: Some(("widget".into(), widget)),
+            last_revision: None,
+            epoch: 1,
+        }));
+        let publisher_bridge = Arc::clone(&bridge);
+        let publisher = thread::spawn(move || caption_publish_to_bridge(&publisher_bridge, "main", 1, json!({"text":"test"})));
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("send was not entered");
+        // A registration, unregistration, use-original lookup or another publish cannot
+        // acquire this same lock while the channel callback is stalled.
+        assert!(matches!(bridge.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        release_tx.send(()).unwrap();
+        publisher.join().unwrap().unwrap();
+        assert_eq!(bridge.lock().unwrap().last_revision, Some(1));
+    }
+
+    #[test]
+    fn caption_input_limits() {
+        assert!(valid_caption_id("123e4567-e89b-12d3-a456-426614174000"));
+        assert!(!valid_caption_id(""));
+        assert!(!valid_caption_id(&"a".repeat(65)));
+        assert!(!valid_caption_id("bad/id"));
+        assert!(validate_caption_snapshot(&json!({"text": "a".repeat(100)})).is_ok());
+        assert!(validate_caption_snapshot(&json!({"text": "a".repeat(16384)})).is_err());
+    }
+
+    #[test]
+    fn command_window_matrix_denies_other_labels() {
+        for label in ["main", "captions", "other", "", "Main"] {
+            assert_eq!(authorize_command(label, CommandWindow::Main).is_ok(), label == "main");
+            assert_eq!(authorize_command(label, CommandWindow::Captions).is_ok(), label == "captions");
+        }
+    }
+}
